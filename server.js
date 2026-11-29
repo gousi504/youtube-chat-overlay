@@ -104,6 +104,11 @@ function handleChat(m, opts) {
 const IMG_HOSTS = /(^|\.)(ggpht\.com|googleusercontent\.com|ytimg\.com|youtube\.com|gstatic\.com)$/;
 const IMG_MAX_BYTES = 2 * 1024 * 1024;
 const IMG_MAX_ITEMS = 600;
+const IMG_MAX_TOTAL = 48 * 1024 * 1024; // all remembered pictures together
+const IMG_MAX_ISSUED = 5000;
+const IMG_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"]);
+const imgSizes = new Map(); // url -> bytes, for pictures that finished loading
+let imgBytes = 0;
 const IMG_TRIES = 4;
 const imgCache = new Map(); // url -> Promise<{ type, body }>, oldest first
 
@@ -122,11 +127,20 @@ async function fetchImage(u) {
     try {
       const r = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(8000) });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      const type = r.headers.get("content-type") || "";
-      if (!type.startsWith("image/")) throw new Error("not an image");
-      const body = Buffer.from(await r.arrayBuffer());
-      if (!body.length || body.length > IMG_MAX_BYTES) throw new Error("bad size");
-      return { type, body };
+      // only plain picture types, and never echo an unknown type back to the browser
+      const type = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (!IMG_TYPES.has(type)) throw new Error("not an image");
+      if (Number(r.headers.get("content-length")) > IMG_MAX_BYTES) throw new Error("too large");
+      // read in pieces and stop as soon as it is too big (the size header can be missing or wrong)
+      const parts = [];
+      let size = 0;
+      for await (const chunk of r.body) {
+        size += chunk.length;
+        if (size > IMG_MAX_BYTES) throw new Error("too large");
+        parts.push(chunk);
+      }
+      if (!size) throw new Error("empty");
+      return { type, body: Buffer.concat(parts, size) };
     } catch (e) {
       lastErr = e;
     }
@@ -143,14 +157,40 @@ function getImage(u) {
   }
   p = fetchImage(u);
   imgCache.set(u, p);
-  p.catch(() => { if (imgCache.get(u) === p) imgCache.delete(u); }); // a failure is not remembered
-  while (imgCache.size > IMG_MAX_ITEMS) imgCache.delete(imgCache.keys().next().value);
+  p.then(
+    (im) => {
+      if (imgCache.get(u) !== p) return;
+      imgSizes.set(u, im.body.length);
+      imgBytes += im.body.length;
+      // keep the total under the cap: drop the oldest pictures (never the one just added)
+      for (const k of imgCache.keys()) {
+        if (imgBytes <= IMG_MAX_TOTAL || k === u) break;
+        dropImage(k);
+      }
+    },
+    () => { if (imgCache.get(u) === p) imgCache.delete(u); } // a failure is not remembered
+  );
+  while (imgCache.size > IMG_MAX_ITEMS) dropImage(imgCache.keys().next().value);
   return p;
+}
+function dropImage(u) {
+  imgCache.delete(u);
+  imgBytes -= imgSizes.get(u) || 0;
+  imgSizes.delete(u);
+}
+// Addresses this server itself handed to the pages. /img serves those, so another web site
+// open in the browser cannot use this tool to fetch pictures of its own choosing.
+const imgIssued = new Set();
+function issue(u) {
+  imgIssued.delete(u);
+  imgIssued.add(u);
+  while (imgIssued.size > IMG_MAX_ISSUED) imgIssued.delete(imgIssued.values().next().value);
 }
 // Returns the address the pages should load. Starts fetching right away, so the picture is
 // usually ready by the time the page asks for it.
 function relay(u) {
   if (!u || !relayable(u)) return u || null;
+  issue(u);
   getImage(u).catch(() => {});
   return "/img?u=" + encodeURIComponent(u);
 }
@@ -160,6 +200,9 @@ const sharpEmoji = (u) => String(u || "").replace(/=w\d+-h\d+(?=-|$)/, "=w72-h72
 app.get("/img", async (req, res) => {
   const u = typeof req.query.u === "string" ? req.query.u : "";
   if (!relayable(u)) return res.status(400).end();
+  // Serve only what this server handed out, or what one of its own pages asks for (a page that
+  // was already open when the tool restarted still holds addresses from before the restart).
+  if (!imgIssued.has(u) && req.headers["sec-fetch-site"] !== "same-origin") return res.status(403).end();
   try {
     const im = await getImage(u);
     res.set({
