@@ -96,10 +96,12 @@
 <body>
 <header>
   <h1>YouTube <span>Chat Overlay</span></h1>
+  <span id="ver" style="font-size:12px;color:var(--muted)"></span>
   <a href="viewers.html" target="_blank" rel="noopener" style="color:var(--accent2);font-size:13px">コメント管理画面を開く ↗</a>
   <div class="status"><span class="dot" id="dot"></span><span id="statusText">未接続</span></div>
 </header>
 
+<div id="verWarn" hidden style="padding:10px 20px;background:#4a1d1d;border-bottom:1px solid #a33;color:#ffd7d7;font-size:13px;line-height:1.7"></div>
 <main>
 <aside>
 
@@ -306,6 +308,18 @@
 (function () {
   let cfg = buildConfig({});
   const $ = (s) => document.querySelector(s);
+
+  // Show which version is running. If the files were updated while the tool kept running, the
+  // old program is still the one answering: say so, because new features will not work until restart.
+  (async () => {
+    const restart = "黒い窓（start.bat）をすべて閉じてから、start.bat を起動し直してください。";
+    let v = null;
+    try { const r = await fetch("/api/version"); if (r.ok) v = await r.json(); } catch {}
+    const warn = (msg) => { const w = $("#verWarn"); w.textContent = msg; w.hidden = false; };
+    if (!v) return warn("更新前の古いプログラムが動いたままです。" + restart);
+    $("#ver").textContent = v.running ? "v" + v.running : "";
+    if (v.installed && v.running !== v.installed) warn("v" + v.installed + " に更新済みですが、古い v" + v.running + " が動いたままです。" + restart);
+  })();
   const $$ = (s) => Array.from(document.querySelectorAll(s));
 
   // ---------- toast ----------

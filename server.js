@@ -9,6 +9,12 @@ const { LiveChat } = require("youtube-chat");
 const { createLedger } = require("./viewers");
 
 const PORT = Number(process.env.PORT) || 3456;
+// Version of the code this process was started with. After update.bat replaces the files, the
+// version on disk moves on while a still-running process keeps the old one: /api/version reports
+// both so the settings page can say "restart me".
+const PKG_PATH = path.join(__dirname, "package.json");
+const readVersion = () => { try { return String(JSON.parse(fs.readFileSync(PKG_PATH, "utf8")).version || ""); } catch { return ""; } };
+const VERSION = readVersion();
 // where config.json / viewers.json live (the tool's own folder unless overridden for testing)
 const DATA_DIR = process.env.YCO_DATA_DIR || __dirname;
 const CONFIG_PATH = path.join(DATA_DIR, "config.json");
@@ -90,6 +96,84 @@ function handleChat(m, opts) {
   }
 }
 
+// ---------- image relay ----------
+// Emoji / badge / sticker pictures live on YouTube's image servers. Loading them straight from
+// the page sometimes fails (the server answers "try later"), and the page then shows a broken
+// picture until it is reloaded. So this server fetches them itself, retries when a fetch fails,
+// keeps them in memory, and the pages load them from here (/img?u=...).
+const IMG_HOSTS = /(^|\.)(ggpht\.com|googleusercontent\.com|ytimg\.com|youtube\.com|gstatic\.com)$/;
+const IMG_MAX_BYTES = 2 * 1024 * 1024;
+const IMG_MAX_ITEMS = 600;
+const IMG_TRIES = 4;
+const imgCache = new Map(); // url -> Promise<{ type, body }>, oldest first
+
+function relayable(u) {
+  try {
+    const x = new URL(u);
+    return x.protocol === "https:" && !x.port && !x.username && !x.password && IMG_HOSTS.test(x.hostname);
+  } catch {
+    return false;
+  }
+}
+async function fetchImage(u) {
+  let lastErr;
+  for (let i = 0; i < IMG_TRIES; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 300 * 2 ** i)); // 0.6s, 1.2s, 2.4s
+    try {
+      const r = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(8000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const type = r.headers.get("content-type") || "";
+      if (!type.startsWith("image/")) throw new Error("not an image");
+      const body = Buffer.from(await r.arrayBuffer());
+      if (!body.length || body.length > IMG_MAX_BYTES) throw new Error("bad size");
+      return { type, body };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  console.error("[img] failed:", lastErr && lastErr.message, u);
+  throw lastErr;
+}
+function getImage(u) {
+  let p = imgCache.get(u);
+  if (p) {
+    imgCache.delete(u); // move to the newest position
+    imgCache.set(u, p);
+    return p;
+  }
+  p = fetchImage(u);
+  imgCache.set(u, p);
+  p.catch(() => { if (imgCache.get(u) === p) imgCache.delete(u); }); // a failure is not remembered
+  while (imgCache.size > IMG_MAX_ITEMS) imgCache.delete(imgCache.keys().next().value);
+  return p;
+}
+// Returns the address the pages should load. Starts fetching right away, so the picture is
+// usually ready by the time the page asks for it.
+function relay(u) {
+  if (!u || !relayable(u)) return u || null;
+  getImage(u).catch(() => {});
+  return "/img?u=" + encodeURIComponent(u);
+}
+// YouTube hands out emoji at 24px, which looks blurry when the overlay font is large.
+const sharpEmoji = (u) => String(u || "").replace(/=w\d+-h\d+(?=-|$)/, "=w72-h72");
+
+app.get("/img", async (req, res) => {
+  const u = typeof req.query.u === "string" ? req.query.u : "";
+  if (!relayable(u)) return res.status(400).end();
+  try {
+    const im = await getImage(u);
+    res.set({
+      "Content-Type": im.type,
+      "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+    });
+    res.send(im.body);
+  } catch {
+    res.set("Cache-Control", "no-store").status(502).end();
+  }
+});
+
 // ---------- youtube chat ----------
 let liveChat = null;
 let status = { connected: false, liveId: null, error: null, source: null };
@@ -128,18 +212,18 @@ function toPlainChat(item) {
       name: item.author.name,
       icon: item.author.thumbnail ? item.author.thumbnail.url : null,
       channelId: item.author.channelId,
-      badge: item.author.badge ? item.author.badge.thumbnail.url : null,
+      badge: item.author.badge ? relay(item.author.badge.thumbnail.url) : null,
     },
-    message: item.message.map((m) =>
-      "text" in m
-        ? { text: m.text }
-        : { emoji: m.url, alt: m.alt || m.emojiText || "" }
-    ),
+    message: item.message.map((m) => {
+      if ("text" in m) return { text: m.text };
+      const alt = m.alt || m.emojiText || "";
+      return m.url ? { emoji: relay(sharpEmoji(m.url)), alt } : { text: alt };
+    }),
     superchat: item.superchat
       ? {
           amount: item.superchat.amount,
           color: item.superchat.color,
-          sticker: item.superchat.sticker ? item.superchat.sticker.url : null,
+          sticker: item.superchat.sticker ? relay(item.superchat.sticker.url) : null,
         }
       : null,
     isMembership: !!item.isMembership,
@@ -211,6 +295,8 @@ app.post("/api/config", (req, res) => {
 });
 
 app.get("/api/status", (req, res) => res.json(status));
+
+app.get("/api/version", (req, res) => res.json({ running: VERSION, installed: readVersion() }));
 
 app.post("/api/connect", async (req, res) => {
   const ok = await connectChat(req.body.url);
@@ -350,14 +436,30 @@ wss.on("connection", (ws, req) => {
   ws.send(JSON.stringify({ type: "status", status }));
 });
 
+function onListenError(err) {
+  if (err && err.code === "EADDRINUSE") {
+    console.error("");
+    console.error("  起動できませんでした: このツールがすでに動いています。");
+    console.error("  先に開いている黒い窓をすべて閉じてから、もう一度 start.bat を起動してください。");
+    console.error("");
+  } else {
+    console.error(err);
+  }
+  process.exit(1);
+}
+// the WebSocket server re-emits the same error, so both need the handler
+server.on("error", onListenError);
+wss.on("error", onListenError);
+
 server.listen(PORT, () => {
   console.log("");
   console.log("==========================================");
-  console.log("  YouTube Chat Overlay");
+  console.log("  YouTube Chat Overlay" + (VERSION ? "  v" + VERSION : ""));
   console.log("  設定画面 : http://localhost:" + PORT + "/");
   console.log("  OBS用URL : http://localhost:" + PORT + "/overlay.html");
   console.log("  コメント管理 : http://localhost:" + PORT + "/viewers.html");
   console.log("==========================================");
+  console.log("  配信中はこの黒い窓を閉じないでください");
   console.log("");
   if (config.autoConnect && config.lastUrl) {
     console.log("[chat] auto-connecting to", config.lastUrl);

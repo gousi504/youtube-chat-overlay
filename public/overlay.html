@@ -147,6 +147,27 @@
     trim();
   }
 
+  // A picture (emoji / badge / sticker) that fails to load is tried again a few times instead of
+  // staying broken. It is kept invisible meanwhile, and dropped if it never arrives.
+  const RETRY_WAIT = [1000, 2000, 4000, 8000, 8000];
+  list.addEventListener("error", (ev) => {
+    const im = ev.target;
+    if (!(im instanceof HTMLImageElement) || im.classList.contains("icon")) return;
+    const n = Number(im.dataset.retry || 0);
+    if (n >= RETRY_WAIT.length) { im.remove(); return; }
+    if (!im.dataset.src) im.dataset.src = im.getAttribute("src");
+    im.dataset.retry = n + 1;
+    im.style.opacity = "0";
+    setTimeout(() => {
+      if (!im.isConnected) return;
+      const base = im.dataset.src;
+      im.src = base + (base.includes("?") ? "&" : "?") + "retry=" + (n + 1);
+    }, RETRY_WAIT[n]);
+  }, true);
+  list.addEventListener("load", (ev) => {
+    if (ev.target instanceof HTMLImageElement) ev.target.style.opacity = "";
+  }, true);
+
   function remove(el) {
     if (!el.isConnected) return;
     el.classList.add("out");

@@ -67,6 +67,21 @@
   .txt img { height: 1.4em; vertical-align: -0.3em; }
   .memo { margin-top: 3px; font-size: 12px; color: #b9a7ff; white-space: pre-wrap; word-break: break-word; }
 
+  /* comment text size (set from the "文字" buttons): everything inside a comment row scales with it */
+  #comments { font-size: var(--cfs, 14px); }
+  #comments .empty { font-size: 14px; }
+  #comments .c { gap: .7em; padding: .65em 16px; }
+  #comments .ico { width: 2.4em; height: 2.4em; }
+  #comments .alias { font-size: 1.07em; }
+  #comments .real, #comments .who .time, #comments .memo { font-size: .86em; }
+  #comments .tag { font-size: .79em; }
+  .size { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+  .size button { width: 28px; padding: 3px 0; font-weight: 700; }
+  .size output { min-width: 2.2em; text-align: center; color: var(--text); font-variant-numeric: tabular-nums; }
+  .bar select { width: auto; padding: 4px 8px; font-size: 12px; }
+  body.solo main { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  body.solo .col + .col { display: none; }
+
   /* viewer list */
   .tools { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
   .tools .line { display: flex; gap: 8px; align-items: center; }
@@ -111,6 +126,12 @@
       <b>コメント</b>
       <span class="hint">行をクリックすると、その人の呼び名やメモを編集できる</span>
       <span class="sp"></span>
+      <span class="size">文字<button class="small" id="btnSmaller" title="文字を小さく">−</button><output id="sizeNow">14</output><button class="small" id="btnBigger" title="文字を大きく">＋</button></span>
+      <select id="order" title="新しいコメントが出る位置">
+        <option value="bottom">新着を下に</option>
+        <option value="top">新着を上に</option>
+      </select>
+      <label class="check"><input type="checkbox" id="solo">コメントだけ表示</label>
       <label class="check"><input type="checkbox" id="autoScroll" checked>新着に自動で追従</label>
       <button class="small" id="btnTest">テストコメント</button>
       <button class="small" id="btnWipe">表示を消す</button>
@@ -189,8 +210,17 @@
   function img(cls, src) {
     const i = el("img", cls);
     i.alt = ""; i.referrerPolicy = "no-referrer";
-    if (typeof src === "string" && /^https:\/\//.test(src)) i.src = src; else i.style.visibility = "hidden";
-    i.onerror = () => { i.style.visibility = "hidden"; };
+    const relayed = typeof src === "string" && src.startsWith("/img?u=");
+    if (relayed || (typeof src === "string" && /^https:\/\//.test(src))) i.src = src; else i.style.visibility = "hidden";
+    // pictures served by this tool (emoji etc.) are tried again a few times before giving up
+    let tries = 0;
+    i.onload = () => { i.style.visibility = ""; };
+    i.onerror = () => {
+      i.style.visibility = "hidden";
+      if (!relayed || tries >= 5) return;
+      tries++;
+      setTimeout(() => { if (i.isConnected) i.src = src + "&retry=" + tries; }, Math.min(8000, 1000 * 2 ** (tries - 1)));
+    };
     return i;
   }
   const pad = (n) => String(n).padStart(2, "0");
@@ -268,10 +298,49 @@
     $("#noComments").hidden = true;
     const r = { m, el: buildRow(m) };
     rows.push(r);
-    box.appendChild(r.el);
+    if (newestTop) box.prepend(r.el); else box.appendChild(r.el);
     while (rows.length > MAX_ROWS) { const old = rows.shift(); old.el.remove(); seen.delete(old.m.id); }
-    if ($("#autoScroll").checked) box.scrollTop = box.scrollHeight;
+    follow();
   }
+  // jump to where the newest comment is (bottom or top, depending on the order setting)
+  function follow() {
+    const box = $("#comments");
+    if ($("#autoScroll").checked) box.scrollTop = newestTop ? 0 : box.scrollHeight;
+  }
+
+  // ---------- view settings (kept in this browser only) ----------
+  const prefs = (() => { try { return JSON.parse(localStorage.getItem("yco-viewers-view")) || {}; } catch { return {}; } })();
+  const savePrefs = () => { try { localStorage.setItem("yco-viewers-view", JSON.stringify(prefs)); } catch {} };
+  const SIZE_MIN = 12, SIZE_MAX = 48, SIZE_STEP = 2;
+  let newestTop = prefs.order === "top";
+  function applySize(px) {
+    prefs.size = Math.max(SIZE_MIN, Math.min(SIZE_MAX, Math.round(Number(px)) || 14));
+    $("#comments").style.setProperty("--cfs", prefs.size + "px");
+    $("#sizeNow").textContent = prefs.size;
+    $("#btnSmaller").disabled = prefs.size <= SIZE_MIN;
+    $("#btnBigger").disabled = prefs.size >= SIZE_MAX;
+    follow();
+  }
+  function applyOrder(order) {
+    newestTop = order === "top";
+    prefs.order = newestTop ? "top" : "bottom";
+    $("#order").value = prefs.order;
+    const box = $("#comments");
+    rows.forEach(r => { if (newestTop) box.prepend(r.el); else box.appendChild(r.el); }); // re-stack what is on screen
+    follow();
+  }
+  function applySolo(on) {
+    prefs.solo = !!on;
+    $("#solo").checked = prefs.solo;
+    document.body.classList.toggle("solo", prefs.solo);
+  }
+  $("#btnSmaller").onclick = () => { applySize(prefs.size - SIZE_STEP); savePrefs(); };
+  $("#btnBigger").onclick = () => { applySize(prefs.size + SIZE_STEP); savePrefs(); };
+  $("#order").onchange = (e) => { applyOrder(e.target.value); savePrefs(); };
+  $("#solo").onchange = (e) => { applySolo(e.target.checked); savePrefs(); };
+  applySize(prefs.size || 14);
+  applyOrder(prefs.order);
+  applySolo(prefs.solo);
   function refreshRows(id) {
     rows.forEach(r => {
       if (id && r.m.author.channelId !== id) return;
@@ -423,6 +492,7 @@
     vs.viewers.forEach(v => viewers.set(v.id, v));
     rc.items.forEach(addComment);
     refreshRows();
+    follow();
     renderList();
     if (editing && dlg.open && !viewers.has(editing)) dlg.close();
   }
