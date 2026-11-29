@@ -497,8 +497,8 @@
     if (editing && dlg.open && !viewers.has(editing)) dlg.close();
   }
   function showStatus(s) {
-    $("#dot").className = "dot " + (s.connected ? "on" : s.error ? "err" : "");
-    $("#statusText").textContent = s.connected ? "接続中: " + s.liveId : s.error ? "エラー: " + s.error : "未接続（設定画面で接続する）";
+    $("#dot").className = "dot " + (s.connected ? "on" : s.waiting ? "" : s.error ? "err" : "");
+    $("#statusText").textContent = s.connected ? "接続中: " + s.liveId : s.waiting ? "配信の開始待ち" : s.error ? "エラー: " + s.error : "未接続（設定画面で接続する）";
   }
   function connect() {
     const ws = new WebSocket((location.protocol === "https:" ? "wss" : "ws") + "://" + location.host + "/?role=admin");

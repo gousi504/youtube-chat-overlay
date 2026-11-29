@@ -109,7 +109,7 @@
   <section>
     <h2>1. YouTube に接続</h2>
     <div class="content">
-      <p class="hint">配信中の動画URL、またはチャンネルURL（@ハンドル可）を貼る。チャンネルURLの場合は今やっている配信を自動で探す。</p>
+      <p class="hint">配信中の動画URL、またはチャンネルURL（@ハンドル可）を貼る。チャンネルURLの場合は今やっている配信を自動で探し、まだ始まっていなければ始まるまで待つ。限定公開の配信は、配信のURLを直接貼る。</p>
       <input type="text" id="url" placeholder="https://www.youtube.com/watch?v=xxxxxxxxxxx">
       <div class="row">
         <label>起動時に自動で接続</label>
@@ -557,15 +557,18 @@
     cfg.lastUrl = url; save();
     $("#connHint").textContent = "接続中……";
     const r = await fetch("/api/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) }).then(r => r.json());
-    if (!r.ok) $("#connHint").textContent = "接続失敗: " + (r.status.error || "配信が見つからない。配信中か確認して");
-    else $("#connHint").textContent = "";
+    if (r.ok) $("#connHint").textContent = "";
+    else if (r.status.waiting) $("#connHint").textContent = WAIT_TEXT + "配信が始まると自動でつながる。" + (r.status.error ? "（" + r.status.error + "）" : "");
+    else $("#connHint").textContent = "接続失敗: " + (r.status.error || "配信が見つからない。配信中か確認して");
   };
+  const WAIT_TEXT = "配信の開始を待っている（30秒ごとに確認）。";
   $("#btnDisconnect").onclick = () => fetch("/api/disconnect", { method: "POST" });
 
   function showStatus(s) {
     const dot = $("#dot");
-    dot.className = "dot " + (s.connected ? "on" : s.error ? "err" : "");
-    $("#statusText").textContent = s.connected ? "接続中: " + s.liveId : s.error ? "エラー: " + s.error : "未接続";
+    dot.className = "dot " + (s.connected ? "on" : s.waiting ? "" : s.error ? "err" : "");
+    $("#statusText").textContent = s.connected ? "接続中: " + s.liveId : s.waiting ? "配信の開始待ち" : s.error ? "エラー: " + s.error : "未接続";
+    if (s.connected && $("#connHint").textContent.startsWith(WAIT_TEXT)) $("#connHint").textContent = "";
   }
 
   // ---------- test ----------

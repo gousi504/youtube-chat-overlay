@@ -219,7 +219,8 @@ app.get("/img", async (req, res) => {
 
 // ---------- youtube chat ----------
 let liveChat = null;
-let status = { connected: false, liveId: null, error: null, source: null };
+// waiting: a channel address was given but no stream is on yet; the server keeps looking
+let status = { connected: false, waiting: false, liveId: null, error: null, source: null };
 
 function setStatus(patch) {
   status = { ...status, ...patch };
@@ -235,12 +236,20 @@ function parseYoutubeInput(input) {
   // https://youtu.be/XXXX  or  https://www.youtube.com/live/XXXX
   m = s.match(/(?:youtu\.be\/|\/live\/)([A-Za-z0-9_-]{11})/);
   if (m) return { liveId: m[1] };
+  // https://studio.youtube.com/video/XXXX/livestreaming (the streamer's own YouTube Studio page)
+  m = s.match(/\/video\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/);
+  if (m) return { liveId: m[1] };
   // https://www.youtube.com/channel/UCxxxx
   m = s.match(/\/channel\/(UC[A-Za-z0-9_-]{22})/);
   if (m) return { channelId: m[1] };
-  // https://www.youtube.com/@handle
-  m = s.match(/@([A-Za-z0-9_.-]+)/);
-  if (m) return { handle: "@" + m[1] };
+  // Channel addresses by name: @handle (may be Japanese, or %E3%81%82... when copied from the
+  // address bar), and the older /c/name and /user/name. These are looked up to a channel id first.
+  m = s.match(/(?:^|[/\s])(@[^/?#\s]+)/) || s.match(/youtube\.com\/((?:c|user)\/[^/?#\s]+)/);
+  if (m) {
+    let name = m[1];
+    try { name = decodeURIComponent(name); } catch {}
+    return { channelPath: name };
+  }
   // raw ids
   if (/^UC[A-Za-z0-9_-]{22}$/.test(s)) return { channelId: s };
   if (/^[A-Za-z0-9_-]{11}$/.test(s)) return { liveId: s };
@@ -277,42 +286,108 @@ function toPlainChat(item) {
   };
 }
 
+// Looks up a channel's id from its name-style address (@handle, c/name, user/name).
+async function resolveChannelId(channelPath) {
+  const url = "https://www.youtube.com/" + channelPath.split("/").map(encodeURIComponent).join("/").replace(/^%40/, "@");
+  const r = await fetch(url, { headers: { "Accept-Language": "ja" }, signal: AbortSignal.timeout(10000) });
+  if (r.status === 404) throw new Error("channel not found");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const m = (await r.text()).match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/);
+  if (!m) throw new Error("channel not found");
+  return m[1];
+}
+
+// The chat library reports problems in English. Say what to do instead.
+const NO_LIVE = /Live Stream was not found|is finished live/;
+function explainChatError(msg, byChannel) {
+  if (/Live Stream was not found/.test(msg)) {
+    return byChannel
+      ? "このチャンネルで公開中の配信が見つからない（限定公開・メンバー限定の配信は、配信のURLを直接入れる）"
+      : "配信が見つからない。URLを確認する";
+  }
+  if (/is finished live/.test(msg)) return "この配信はもう終わっている";
+  if (/Continuation was not found/.test(msg)) return "この配信のコメント欄を読めない（メンバー限定・コメントがオフ・年齢制限などの配信は読めない）";
+  if (/API Key was not found|Client Version was not found/.test(msg)) return "YouTube のページを読み取れなかった。少し待って接続し直す";
+  return msg;
+}
+
+// connectSeq changes whenever the user connects or disconnects, so that a slow lookup or a
+// pending "look again" from an earlier attempt can tell it is no longer wanted.
+let connectSeq = 0;
+let waitTimer = null;
+const WAIT_MS = 30000;
+
 async function connectChat(input) {
   disconnectChat();
-  const id = parseYoutubeInput(input);
+  const seq = connectSeq;
+  let id = parseYoutubeInput(input);
   if (!id) {
-    setStatus({ error: "URLの形式を認識できなかった", source: input });
+    setStatus({ error: "URLの形式を認識できなかった。配信のURLか、チャンネルのURLを貼る", source: input });
     return false;
   }
-  liveChat = new LiveChat(id, 1000);
-  liveChat.on("start", (liveId) => {
-    setStatus({ connected: true, liveId, error: null, source: input });
+  const byChannel = !id.liveId;
+  if (id.channelPath) {
+    try {
+      id = { channelId: await resolveChannelId(id.channelPath) };
+    } catch (e) {
+      if (seq !== connectSeq) return false;
+      console.error("[chat] channel lookup failed:", e && e.message);
+      setStatus({
+        error: /channel not found/.test(e && e.message)
+          ? "チャンネルが見つからない。URLを確認するか、配信のURLを直接入れる"
+          : "チャンネルを調べられなかった（インターネット接続を確認する）",
+        source: input,
+      });
+      return false;
+    }
+    if (seq !== connectSeq) return false;
+  }
+  return startChat(id, input, byChannel, seq);
+}
+
+async function startChat(id, input, byChannel, seq) {
+  const chat = new LiveChat(id, 1000);
+  liveChat = chat;
+  let lastError = "";
+  chat.on("start", (liveId) => {
+    setStatus({ connected: true, waiting: false, liveId, error: null, source: input });
     console.log("[chat] connected:", liveId);
   });
-  liveChat.on("end", (reason) => {
+  chat.on("end", (reason) => {
     setStatus({ connected: false, error: reason || null });
     console.log("[chat] ended:", reason);
   });
-  liveChat.on("error", (err) => {
-    const msg = err && err.message ? err.message : String(err);
-    console.error("[chat] error:", msg);
-    setStatus({ error: msg });
+  chat.on("error", (err) => {
+    lastError = err && err.message ? err.message : String(err);
+    console.error("[chat] error:", lastError);
+    setStatus({ error: explainChatError(lastError, byChannel) });
   });
-  liveChat.on("chat", (item) => {
+  chat.on("chat", (item) => {
     try {
       handleChat(toPlainChat(item));
     } catch (e) {
       console.error("[chat] parse error:", e);
     }
   });
-  const ok = await liveChat.start();
-  if (!ok) {
-    setStatus({ connected: false });
+  const ok = await chat.start();
+  if (seq !== connectSeq) return false; // the user connected to something else / disconnected meanwhile
+  if (ok) return true;
+  chat.removeAllListeners();
+  if (liveChat === chat) liveChat = null;
+  // A channel address with no stream yet (connected before going live): keep looking.
+  if (byChannel && NO_LIVE.test(lastError)) {
+    setStatus({ connected: false, waiting: true, source: input });
+    waitTimer = setTimeout(() => { if (seq === connectSeq) startChat(id, input, byChannel, seq); }, WAIT_MS);
+    return false;
   }
-  return ok;
+  setStatus({ connected: false, waiting: false });
+  return false;
 }
 
 function disconnectChat() {
+  connectSeq++;
+  clearTimeout(waitTimer);
+  waitTimer = null;
   if (liveChat) {
     try {
       liveChat.stop("手動で切断");
@@ -320,7 +395,7 @@ function disconnectChat() {
     liveChat.removeAllListeners();
     liveChat = null;
   }
-  setStatus({ connected: false, liveId: null });
+  setStatus({ connected: false, waiting: false, liveId: null });
 }
 
 // ---------- API ----------
