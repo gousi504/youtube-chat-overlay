@@ -7,5 +7,6 @@ viewers.broken-*.json
 dist/
 runtime/
 version.txt
+update-log.txt
 .claude/
 .env
