@@ -39,7 +39,9 @@ const jsonLarge = express.json({ limit: "30mb" }); // only for restoring a viewe
 app.use((req, res, next) => (req.path === "/api/viewers/import" ? jsonLarge : jsonSmall)(req, res, next));
 app.use(express.static(path.join(__dirname, "public")));
 
-const server = http.createServer(app);
+// start.bat raises Node's header limit so that YouTube's large responses can be read. That flag
+// is process-wide, so requests coming *in* to this server are pinned back to the normal 16KB.
+const server = http.createServer({ maxHeaderSize: 16384 }, app);
 const wss = new WebSocketServer({ server, verifyClient: (info) => isLocalRequest(info.req) });
 // The management page connects with ?role=admin. Only those connections receive viewer-ledger
 // data (nicknames, memos, visit counts). The pages shown in OBS never get it.
