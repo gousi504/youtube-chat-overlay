@@ -23,6 +23,8 @@ $log = Join-Path $here "update-log.txt"
 try { if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 300KB) { Remove-Item -LiteralPath $log -Force } } catch {}
 # Logging must never be the reason an update fails.
 function Write-Log($msg) {
+  # The file gets sent to someone else: hide the Windows user name that sits inside folder paths.
+  $msg = [regex]::Replace("$msg", '(?i)([\\/]Users[\\/])[^\\/\r\n]+', '$1***')
   try { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 } catch {}
 }
 function Show-LogHint {
@@ -35,14 +37,24 @@ function Show-LogHint {
 function Invoke-Logged([string]$exe, [string[]]$params) {
   $ErrorActionPreference = "Continue" # PowerShell 5.1 turns stderr lines into errors under "Stop"
   $script:code = -1
+  $all = @()
   try {
-    $out = (& $exe @params 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -First 40) -join "`r`n      "
+    # Let the program finish before looking at its output: cutting the pipeline short
+    # (Select-Object -First) kills it midway and loses the real exit code.
+    $all = & $exe @params 2>&1
     $script:code = $LASTEXITCODE
   } catch {
-    $out = "could not run: " + $_.Exception.Message
+    $all = @("could not run: " + $_.Exception.Message)
   }
   Write-Log ("  $exe -> exit " + $script:code)
-  if ($out) { Write-Log ("      " + $out) }
+  Write-LogLines $all
+}
+function Write-LogLines($lines) {
+  $keep = @($lines | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+  if (-not $keep.Count) { return }
+  $text = ($keep | Select-Object -First 40) -join "`r`n      "
+  if ($keep.Count -gt 40) { $text += "`r`n      ... (" + ($keep.Count - 40) + " more lines)" }
+  Write-Log ("      " + $text)
 }
 
 function Wait-Enter($msg) { Write-Host ""; [void](Read-Host $msg) }
@@ -63,11 +75,13 @@ function Test-Running {
 # robocopy: exit code 8 or more means something could not be copied
 function Copy-Tree([string[]]$opts) {
   # with these switches robocopy only prints the files it could not copy, and why
-  $out = (& robocopy.exe @opts /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -First 40) -join "`r`n      "
+  # (robocopy must run to the end before its output is trimmed: see Invoke-Logged)
+  $all = & robocopy.exe @opts /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
   $rc = $LASTEXITCODE
   Write-Log ("  robocopy -> " + $opts[1] + " : exit " + $rc)
-  if ($out) { Write-Log ("      " + $out) }
-  if ($rc -ge 8) { throw "copy" }
+  Write-LogLines $all
+  # 8 or more: something was not copied. Below 0 / no code at all: robocopy did not run properly.
+  if ($null -eq $rc -or $rc -ge 8 -or $rc -lt 0) { throw "copy" }
 }
 function Stop-WithError($step, $lines) {
   Write-Log "FAILED: $step"
