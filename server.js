@@ -308,6 +308,9 @@ function explainChatError(msg, byChannel) {
   if (/is finished live/.test(msg)) return "この配信はもう終わっている";
   if (/Continuation was not found/.test(msg)) return "この配信のコメント欄を読めない（メンバー限定・コメントがオフ・年齢制限などの配信は読めない）";
   if (/API Key was not found|Client Version was not found/.test(msg)) return "YouTube のページを読み取れなかった。少し待って接続し直す";
+  // YouTube's response headers were bigger than this process accepts. start.bat raises the limit
+  // (--max-http-header-size), so this shows up when the server was started some other way.
+  if (/Header overflow|HEADERS?_OVERFLOW/i.test(msg)) return "YouTube からの返事が大きすぎて受け取れなかった。黒い窓を閉じて、start.bat から起動し直す";
   return msg;
 }
 
